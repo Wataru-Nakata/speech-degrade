@@ -1,0 +1,14 @@
+.venv/
+*.egg-info/
+dist/
+build/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.coverage
+*.wav
+*.flac
+*.tar
+*.jsonl
+.env

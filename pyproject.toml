@@ -1,0 +1,44 @@
+[build-system]
+requires = ["uv_build>=0.12.0,<0.13"]
+build-backend = "uv_build"
+
+[project]
+name = "speech-degrade"
+version = "0.1.0"
+description = "Reproducible speech degradation with layered noise, spatial rooms and device and channel effects"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Wataru Nakata"}]
+keywords = ["audio", "speech", "augmentation", "room-acoustics", "noise"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Sound/Audio :: Sound Synthesis",
+  "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.24", "scipy>=1.10", "soundfile>=0.12"]
+
+[project.urls]
+Homepage = "https://github.com/Wataru-Nakata/speech-degrade"
+Issues = "https://github.com/Wataru-Nakata/speech-degrade/issues"
+
+[project.scripts]
+speech-degrade = "speech_degrade.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11"]
+
+[tool.uv.build-backend]
+source-include = ["tests/**/*.py", "docs/*.md", "examples/*.py"]
+
+[tool.ruff]
+line-length = 105
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,188 @@
+"""User-owned audio indexed by provenance, independent of the corpus size on disk."""
+
+import io
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from ._schedule import pick
+
+
+@dataclass(frozen=True)
+class _File:
+    path: Path
+    offset: int | None
+    size: int | None
+
+    def open(self) -> sf.SoundFile:
+        if self.offset is None:
+            return sf.SoundFile(self.path)
+        # Indexed audio in an uncompressed tar. Never extract paths from an archive.
+        with self.path.open("rb") as stream:
+            stream.seek(self.offset)
+            data = stream.read(self.size)
+        if len(data) != self.size:
+            raise ValueError("Truncated audio record")
+        return sf.SoundFile(io.BytesIO(data))
+
+
+def _name(row: dict, field: str) -> str:
+    name = row.get(field)
+    if not isinstance(name, str) or not name.strip() or name.startswith(("/", "\\")) or "\x00" in name:
+        raise ValueError(f"Expected a nonempty relative {field}")
+    return name
+
+
+class Library:
+    """An index of local environmental recordings and measured impulse responses.
+
+    Use from_directory or from_manifest. Audio is read only at render time.
+    """
+
+    def __init__(self):
+        self._files: dict[str, _File] = {}
+        self._dry: set[str] = set()
+        self._onsets: dict[str, int] = {}
+        self._noise: dict[str, dict[str, list[str]]] = {}
+        self._by_environment: dict[str, dict[str, dict[str, list[str]]]] = {"indoor": {}, "outdoor": {}}
+        self._rooms: dict[tuple[str, str], dict[str, list[str]]] = {}
+
+    @classmethod
+    def from_directory(cls, directory: str | Path) -> "Library":
+        root = Path(directory).resolve(strict=True)
+        result = cls()
+        for kind in ("noise", "rir"):
+            for file in sorted((root / kind).rglob("*")):
+                if not file.is_file() or file.suffix.lower() not in (".wav", ".flac", ".ogg"):
+                    continue
+                rel = file.relative_to(root)
+                fields = ("corpus", "category") if kind == "noise" else ("corpus", "room", "mic")
+                if len(rel.parts) != len(fields) + 2:
+                    raise ValueError(f"Expected {kind}/{'/'.join(fields)}/file, got {rel}")
+                row = dict(zip(fields, rel.parts[1:-1], strict=True))
+                result._add(root, dict(row, kind=kind, id=rel.as_posix(), path=rel.as_posix()))
+        if not result._files:
+            raise ValueError("No noise or RIR files found in the library")
+        return result
+
+    @classmethod
+    def from_manifest(cls, manifest: str | Path) -> "Library":
+        file = Path(manifest).resolve(strict=True)
+        result = cls()
+        with file.open(encoding="utf-8") as rows:
+            for i, line in enumerate(rows, start=1):
+                if line.strip():
+                    try:
+                        result._add(file.parent, json.loads(line))
+                    except (ValueError, TypeError, OSError) as exc:
+                        raise ValueError(f"Invalid manifest line {i}: {exc}") from exc
+        if not result._files:
+            raise ValueError("Empty library")
+        return result
+
+    def _add(self, root: Path, row: dict) -> None:
+        if not isinstance(row, dict):
+            raise ValueError("Expected an object")
+        key, corpus = _name(row, "id"), _name(row, "corpus")
+        if key in self._files:
+            raise ValueError(f"Duplicate ID {key}")
+        path = root / _name(row, "path")
+        path = path.resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError("Audio must be a file inside the library")
+        offset, size = row.get("offset"), row.get("size")
+        if offset is not None or size is not None:
+            if (
+                type(offset) is not int
+                or offset < 0
+                or type(size) is not int
+                or not 0 < size <= 256 * 2**20
+            ):
+                raise ValueError("Expected a byte offset and a size up to 256 MiB")
+            if offset + size > path.stat().st_size:
+                raise ValueError("Byte range extends beyond the shard")
+        self._files[key] = _File(path, offset, size)
+
+        if row.get("kind") == "noise":
+            if not isinstance(row.get("dry", False), bool):
+                raise ValueError("dry must be a boolean")
+            if row.get("dry"):
+                self._dry.add(key)
+            category = _name(row, "category")
+            scene = row.get("environment", "any")
+            if scene not in ("indoor", "outdoor", "any"):
+                raise ValueError("environment must be indoor, outdoor or any")
+            self._noise.setdefault(corpus, {}).setdefault(category, []).append(key)
+            for label, mapping in self._by_environment.items():
+                if scene in (label, "any"):
+                    mapping.setdefault(corpus, {}).setdefault(category, []).append(key)
+        elif row.get("kind") == "rir":
+            if "direct_sample" in row:
+                onset = row["direct_sample"]
+                if type(onset) is not int or onset < 0:
+                    raise ValueError("direct_sample must be a nonnegative integer")
+                self._onsets[key] = onset
+            mics = self._rooms.setdefault((corpus, _name(row, "room")), {})
+            mics.setdefault(_name(row, "mic"), []).append(key)
+        else:
+            raise ValueError("kind must be noise or rir")
+
+    def summary(self) -> dict:
+        return {
+            "recordings": sum(
+                len(ids) for categories in self._noise.values() for ids in categories.values()
+            ),
+            "categories": sum(map(len, self._noise.values())),
+            "noise_corpora": len(self._noise),
+            "rooms": len(self._rooms),
+            "microphones": sum(map(len, self._rooms.values())),
+            "responses": sum(len(ids) for mics in self._rooms.values() for ids in mics.values()),
+        }
+
+    def _draw_noise(self, rng: np.random.Generator, used: set[str], scene: str) -> dict | None:
+        # Context is a preference. A single-environment library still works in all scenes.
+        location = {"call": "indoor", "street": "outdoor"}.get(scene, scene)
+        pool = self._by_environment.get(location) or self._noise
+        # Sample the corpus and category before the recording, even in very skewed banks.
+        available = {
+            corpus: [
+                category
+                for category, ids in groups.items()
+                if len(ids) > len(used) or any(key not in used for key in ids)
+            ]
+            for corpus, groups in pool.items()
+        }
+        corpora = [corpus for corpus, categories in available.items() if categories]
+        if not corpora:
+            return None
+        corpus = pick(rng, corpora)
+        category = pick(rng, available[corpus])
+        keys = pool[corpus][category]
+        key = pick(rng, keys)
+        if key in used:
+            key = pick(rng, [other for other in keys if other not in used])
+        used.add(key)
+        return dict(kind="recorded", corpus=corpus, category=category, id=key, dry=key in self._dry)
+
+    def _draw_room(self, rng: np.random.Generator, sources: int) -> dict:
+        corpus, room = pick(rng, list(self._rooms))
+        mics = self._rooms[corpus, room]
+        mic = pick(rng, list(mics))
+        ids = mics[mic]
+        # Draw the foreground first. Adding sources must not move the speaker.
+        paths = [pick(rng, ids)]
+        if sources > 1 and len(ids) > 1:
+            remaining = [key for key in ids if key != paths[0]]
+            order = rng.choice(len(remaining), min(sources - 1, len(remaining)), replace=False)
+            paths.extend(remaining[i] for i in order)
+        return dict(
+            kind="measured",
+            corpus=corpus,
+            room=room,
+            mic=mic,
+            paths=[paths[i % len(paths)] for i in range(sources)],
+            reused=sources > len(paths),
+        )
