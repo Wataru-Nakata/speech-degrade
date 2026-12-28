@@ -1,7 +1,6 @@
 """Shared-room shoebox reflections and a frequency-dependent diffuse field."""
 
 from functools import lru_cache
-from itertools import product
 
 import numpy as np
 from scipy import signal
@@ -25,7 +24,11 @@ ROOM_TYPES = tuple(_PROFILES)
 _SPEED = 343.0
 
 
-def draw(rng: np.random.Generator, sources: int, profiles: tuple[str, ...]) -> dict:
+def draw(
+    rng: np.random.Generator,
+    sources: int,
+    profiles: tuple[str, ...],
+) -> dict:
     profile = pick(rng, profiles)
     small, large, bounds = _PROFILES[profile]
     size = rng.uniform(small, large)
@@ -60,64 +63,87 @@ def draw(rng: np.random.Generator, sources: int, profiles: tuple[str, ...]) -> d
     )
 
 
-@lru_cache(maxsize=1)
-def _images() -> tuple[np.ndarray, np.ndarray]:
-    cells = np.array([p for p in product(range(-7, 8), repeat=3) if 0 < sum(map(abs, p)) <= 7])
-    near = (np.abs(cells) + (cells < 0)) // 2
-    hits = np.stack((near, np.abs(cells) - near), axis=-1).reshape(-1, 6)
-    return cells, hits
-
-
 @lru_cache(maxsize=16)
 def _filters(rate: int) -> tuple[np.ndarray, np.ndarray]:
     return tuple(signal.firwin(81, f, fs=rate) for f in (500, 3000))
 
 
-def _response(room: dict, source: int, rate: int, rng: np.random.Generator) -> np.ndarray:
+def _align(h: np.ndarray, arrival: float, half: int) -> np.ndarray:
+    """Advance a measured-in-samples delay, including its fractional part."""
+    origin = round(arrival)
+    if not 0 <= origin < len(h):
+        raise ValueError("Direct arrival outside the computed response")
+    # Centered windowed sinc evaluates h at t + (arrival - origin).
+    kernel = np.sinc(np.arange(-half, half + 1) + (arrival - origin)) * np.hanning(2 * half + 1)
+    return signal.convolve(h, kernel / kernel.sum(), mode="same", method="direct")[origin:]
+
+
+def _pra_early(room: dict, source: int, rate: int, transition: float) -> tuple[np.ndarray, dict]:
+    import pyroomacoustics as pra
+
+    size, mic = np.array(room["size_m"]), np.array(room["mic"])
+    position = np.array(room["sources"][source])
+    distance = float(np.linalg.norm(position - mic))
+    volume = np.prod(size)
+    area = 2 * (volume / size).sum()
+    exponent = 0.161 * volume / (area * np.asarray(room["rt60_s"]))
+    names = ("west", "east", "south", "north", "floor", "ceiling")
+    materials = {
+        name: pra.Material(
+            {
+                "center_freqs": [250, 1000, 4000],
+                "coeffs": (-np.expm1(-exponent * weight)).tolist(),
+            }
+        )
+        for name, weight in zip(names, room["walls"], strict=True)
+    }
+    box = pra.ShoeBox(size, fs=rate, materials=materials, max_order=7, use_rand_ism=False)
+    box.set_sound_speed(_SPEED)
+    box.add_microphone(mic)
+    box.add_source(position)
+    box.compute_rir()
+
+    # Neither the largest reflection nor an arbitrary threshold defines time zero.
+    half = int(pra.constants.get("frac_delay_length")) // 2
+    propagation = distance * rate / box.c
+    h = _align(np.asarray(box.rir[0][0], dtype=np.float64), propagation + half, half)
+    h = h[: int(np.ceil(2 * transition * rate))]
+    relative_time = np.arange(len(h)) / rate
+    h *= distance * np.cos(0.5 * np.pi * np.clip(relative_time / transition - 1, 0, 1))
+    return h, dict(
+        version=pra.__version__, propagation_samples=float(propagation), filter_delay_samples=half
+    )
+
+
+def _response(room: dict, source: int, rate: int, rng: np.random.Generator) -> tuple[np.ndarray, dict]:
     size, mic = np.asarray(room["size_m"]), np.asarray(room["mic"])
     position = np.array(room["sources"][source])
     rt = np.array(room["rt60_s"])
     volume = np.prod(size)
     area = 2 * (volume / size).sum()
     direct = np.linalg.norm(position - mic)
-
-    cells, hits = _images()
-    images = cells * size + np.where(cells % 2, size - position, position)
-    distance = np.linalg.norm(images - mic, axis=1)
-    arrival = np.maximum((distance - direct) / _SPEED, 0.0)
     transition = np.clip(3 * (4 * volume / area) / _SPEED, 0.010, 0.062)
-    keep = arrival < transition * 2
-    distance, arrival = distance[keep], arrival[keep]
-    bounces = hits[keep] @ room["walls"]
-    delay = arrival * rate
-    left = delay.astype(int)
-    frac = delay - left
-    early = (direct / distance) * np.cos(0.5 * np.pi * np.clip(arrival / transition - 1, 0, 1))
-
     n = int(np.ceil(rate * rt.max() * 1.1))
+    early, info = _pra_early(room, source, rate, transition)
+    info["source"] = source
     time = np.arange(n) / rate
     # Expected image density in a spherical shell, relative to the direct path.
     diffuse = rng.standard_normal(n) * direct * np.sqrt(4 * np.pi * _SPEED / (volume * rate))
     diffuse *= np.sin(0.5 * np.pi * np.clip(time / transition - 1, 0, 1))
-    bands = []
-    for seconds in rt:
-        gain = early * np.exp(-0.5 * 0.161 * volume / (area * seconds) * bounces)
-        wave = np.bincount(left, gain * (1 - frac), minlength=n)[:n]
-        wave += np.bincount(left + 1, gain * frac, minlength=n)[:n]
-        wave += diffuse * np.exp(-np.log(1000) * (time + direct / _SPEED) / seconds)
-        bands.append(wave)
-    low, mid, high = bands
+    low, mid, high = (
+        diffuse * np.exp(-np.log(1000) * (time + direct / _SPEED) / seconds) for seconds in rt
+    )
     lo, hi = _filters(rate)
     response = high + signal.fftconvolve(low - mid, lo, mode="same")
     response += signal.fftconvolve(mid - high, hi, mode="same")
+    response[: len(early)] += early
     response[0] = 1.0
-    return response
+    return response, info
 
 
 def impulse(room: dict, source: int, rate: int, seed: int, library: Library) -> tuple[np.ndarray, dict]:
     if room["kind"] == "synthetic":
-        h = _response(room, source, rate, rng_for(seed, f"diffuse/{source}"))
-        info = {"source": source}
+        h, info = _response(room, source, rate, rng_for(seed, f"diffuse/{source}"))
     else:
         key = room["paths"][source]
         h, info = read_asset(library, key, rate)

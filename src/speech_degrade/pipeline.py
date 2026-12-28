@@ -10,7 +10,15 @@ import numpy as np
 
 from . import _channel, _device, noise, rooms
 from ._audio import rms, waveform
-from ._schedule import CYCLE_SIZE, EFFECTS, check_id, derive, rng_for, select
+from ._schedule import (
+    DEFAULT_COUNT,
+    DEFAULT_SCENE_PROBABILITY,
+    EFFECTS,
+    check_id,
+    derive,
+    rng_for,
+    select,
+)
 from .library import Library
 
 
@@ -22,9 +30,9 @@ class Result:
     trace: dict
 
 
-def _probability(value: float | None, available: bool, label: str) -> float:
+def _probability(value: float | None, available: bool, label: str, default: float) -> float:
     if value is None:
-        return 0.5 if available else 0.0
+        return default if available else 0.0
     if not 0 <= value <= 1 or (value > 0 and not available):
         raise ValueError(
             f"{label} must be in [0, 1] and requires a corresponding library for values > 0"
@@ -49,12 +57,18 @@ def _headroom(x: np.ndarray) -> tuple[np.ndarray, float]:
 
 
 class Augmenter:
-    """Index scenes by (seed, index) so worker count and processing order can change freely."""
+    """Index scenes by (seed, index) independently of worker order.
+
+    Noise comes from URGENT_ROOT by default. Pass recorded_noise=0 for procedural noise.
+    The mixed schedule draws independent effects by default on 80% of examples.
+    Set scene_probability to 0 or 1 for pure independent or contextual sampling.
+    """
 
     def __init__(
         self,
         *,
         seed: int = 0,
+        scene_probability: float = DEFAULT_SCENE_PROBABILITY,
         library: Library | None = None,
         recorded_noise: float | None = None,
         measured_rooms: float | None = None,
@@ -65,9 +79,16 @@ class Augmenter:
         codecs: Sequence[str] = _channel.PORTABLE,
     ):
         self.seed = check_id(seed, "seed")
+        if isinstance(scene_probability, bool) or not 0 <= scene_probability <= 1:
+            raise ValueError("scene_probability must be in [0, 1]")
+        self.scene_probability = float(scene_probability)
         self.library = library if library is not None else Library()
-        self.recorded_noise = _probability(recorded_noise, bool(self.library._noise), "recorded_noise")
-        self.measured_rooms = _probability(measured_rooms, bool(self.library._rooms), "measured_rooms")
+        self.recorded_noise = _probability(
+            recorded_noise, library is None or bool(library._noise), "recorded_noise", 1.0
+        )
+        self.measured_rooms = _probability(
+            measured_rooms, bool(self.library._rooms), "measured_rooms", 0.5
+        )
         self.noise_types = _options(noise_types, noise.NOISE_TYPES)
         self.room_types = _options(room_types, rooms.ROOM_TYPES)
         self.codecs = _options(codecs, _channel.CODECS)
@@ -81,11 +102,16 @@ class Augmenter:
     def plan(self, index: int = 0, *, effects: Iterable[str] | None = None) -> dict:
         """Sample the full recipe without opening recordings or running codecs."""
         index = check_id(index, "index")
-        scene, names = select(self.seed, index, effects)
+        scene, names = select(self.seed, index, effects, scene_probability=self.scene_probability)
         key = derive(self.seed, f"example/{index}")
         plan = dict(seed=self.seed, index=index, scene=scene, effects=names)
+        if effects is None:
+            plan["scene_probability"] = self.scene_probability
         sources = 1
         if "noise" in names:
+            # Load once, and keep room-only and other noise-free plans independent of the corpus.
+            if self.recorded_noise and not self.library._noise:
+                self.library = Library.from_urgent()
             plan["noise"] = noise.draw(
                 rng_for(key, "noise"),
                 scene,
@@ -175,7 +201,7 @@ class Augmenter:
             raise ValueError("Replay mismatch. Check assets, software versions and trace integrity")
         return result
 
-    def coverage(self, count: int = CYCLE_SIZE, *, start: int = 0) -> dict:
+    def coverage(self, count: int = DEFAULT_COUNT, *, start: int = 0) -> dict:
         """Count planned subsets, co-occurrences, locations and noise layers without rendering."""
         start = check_id(start, "start")
         if check_id(count, "count") == 0 or start + count > 2**64:
@@ -238,7 +264,11 @@ class Augmenter:
 
 
 def degrade(
-    audio: np.ndarray, sample_rate: int, *, seed: int = 0, effects: Iterable[str] | None = None
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    effects: Iterable[str] | None = None,
+    **settings,
 ) -> np.ndarray:
-    """Quick single-example call. Use Augmenter for traces, custom banks and full cycles."""
-    return Augmenter(seed=seed)(audio, sample_rate, effects=effects).audio
+    """Degrade one example with Augmenter settings. Reuse an Augmenter for datasets."""
+    return Augmenter(**settings)(audio, sample_rate, effects=effects).audio

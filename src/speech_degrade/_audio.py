@@ -52,8 +52,11 @@ def read_asset(
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Read a bounded crop of noise, or the first five seconds of a measured RIR."""
-    with library._files[key].open() as stream:
+    asset = library._files[key]
+    with asset.open() as stream:
         source = stream.samplerate
+        if asset.rate is not None and asset.rate != source:
+            raise ValueError(f"Unexpected sample rate for {key}: got {source} Hz")
         if not 1000 <= source <= 384000 or not 1 <= stream.channels <= 32 or stream.frames <= 0:
             raise ValueError(f"Unusable audio header for {key}")
         if length is None and stream.channels != 1:

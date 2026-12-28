@@ -1,4 +1,4 @@
-"""Render a complete schedule twice with a deterministic, synthetic test signal."""
+"""Render 512 plans twice with a deterministic, synthetic test signal."""
 
 import argparse
 import json
@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from scipy import signal
 
-from speech_degrade import CODECS, CYCLE_SIZE, ROOM_TYPES, Augmenter, Library
+from speech_degrade import CODECS, ROOM_TYPES, Augmenter, Library
 
 RATE = 24000
 
@@ -57,7 +57,7 @@ def audit(aug: Augmenter) -> dict:
     counts = Counter()
     masks, rooms, recordings = set(), set(), set()
     errors, limited = [], 0
-    for i in range(CYCLE_SIZE):
+    for i in range(report["count"]):
         result = aug(x, RATE, index=i)
         trace = json.loads(json.dumps(result.trace, allow_nan=False))
         plan = trace["plan"]
@@ -101,17 +101,22 @@ def audit(aug: Augmenter) -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--scene-probability", type=float, default=0.2)
     parser.add_argument("--native", action="store_true", help="Also require libopus and ffmpeg")
     parser.add_argument("--library", type=Path)
+    parser.add_argument("--recorded-noise", type=float)
     args = parser.parse_args()
     library = None
     if args.library:
         load = Library.from_directory if args.library.is_dir() else Library.from_manifest
         library = load(args.library)
-    aug = (
-        Augmenter(seed=args.seed, library=library, codecs=CODECS)
-        if args.native
-        else Augmenter(seed=args.seed, library=library)
+    options = dict(codecs=CODECS) if args.native else {}
+    aug = Augmenter(
+        seed=args.seed,
+        library=library,
+        recorded_noise=args.recorded_noise,
+        scene_probability=args.scene_probability,
+        **options,
     )
     report = audit(aug)
     report["synthetic_room_percentiles_10_50_90"] = room_stats(args.seed)

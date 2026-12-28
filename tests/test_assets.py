@@ -27,6 +27,22 @@ def _rir():
     return h
 
 
+def test_urgent_absolute_path_and_rate_check(tmp_path, probe, monkeypatch):
+    monkeypatch.setenv("URGENT_ROOT", str(tmp_path))
+    train = tmp_path / "data/train_sources"
+    train.mkdir(parents=True)
+    path = tmp_path / "wind.wav"
+    sf.write(path, _event(), 16000)
+    scp = train / "noise_scoures.scp"
+    scp.write_text(f"wind 16000 {path}\n")
+    x = probe()
+    out = Augmenter()(x, 24000, effects=["noise"])
+    assert out.trace["layers"][0]["source_rate"] == 16000
+    scp.write_text(f"wind 48000 {path}\n")
+    with pytest.raises(ValueError, match="sample rate"):
+        Augmenter()(x, 24000, effects=["noise"])
+
+
 def test_directory_tree_wet_noise_and_resampling(probe, tmp_path):
     event = tmp_path / "noise" / "archive" / "tools" / "sample.flac"
     rir = tmp_path / "rir" / "measurements" / "room1" / "mic1" / "p1.wav"
@@ -45,6 +61,39 @@ def test_directory_tree_wet_noise_and_resampling(probe, tmp_path):
     assert str(tmp_path) not in json.dumps(out.trace)
     assert out.audio.shape == x.shape
     aug.replay(x, 24000, out.trace)
+
+
+@pytest.mark.parametrize("manifest", [False, True])
+def test_recorded_ambience_bypasses_room_in_the_waveform(tmp_path, probe, manifest):
+    x = probe()
+    event = tmp_path / "noise" / "local" / "street" / "ambience.wav"
+    event.parent.mkdir(parents=True)
+    recorded = np.zeros_like(x)
+    recorded[[1400, 1697, 2810]] = [0.6, -0.3, 0.1]
+    sf.write(event, recorded, 24000, subtype="FLOAT")
+    if manifest:
+        row = dict(
+            id="a",
+            kind="noise",
+            path=event.relative_to(tmp_path).as_posix(),
+            corpus="local",
+            category="street",
+        )
+        library = Library.from_manifest(_manifest(tmp_path, [row]))
+    else:
+        library = Library.from_directory(tmp_path)
+    aug = Augmenter(seed=4, library=library, recorded_noise=1, snr_db=(12, 12))
+    with_room = aug(x, 24000, effects=["room"])
+    mixture = aug(x, 24000, effects=["room", "noise"])
+    assert mixture.trace["plan"]["room"] == with_room.trace["plan"]["room"]
+    assert len(mixture.trace["plan"]["room"]["sources"]) == 1
+    assert not mixture.trace["plan"]["noise"]["layers"][0]["dry"]
+    # Remove the common foreground and verify the actual noise, including its own echoes.
+    residual = (
+        mixture.audio.astype(float) / mixture.trace["pre_channel_gain"]
+        - with_room.audio.astype(float) / with_room.trace["pre_channel_gain"]
+    )
+    np.testing.assert_allclose(residual / residual[1400], recorded / recorded[1400], atol=1e-6)
 
 
 def test_indexed_tar_and_same_microphone_paths(tmp_path, probe):

@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,11 +12,12 @@ import soundfile as sf
 from ._schedule import pick
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _File:
     path: Path
-    offset: int | None
-    size: int | None
+    offset: int | None = None
+    size: int | None = None
+    rate: int | None = None
 
     def open(self) -> sf.SoundFile:
         if self.offset is None:
@@ -39,7 +41,7 @@ def _name(row: dict, field: str) -> str:
 class Library:
     """An index of local environmental recordings and measured impulse responses.
 
-    Use from_directory or from_manifest. Audio is read only at render time.
+    Audio is read only at render time.
     """
 
     def __init__(self):
@@ -49,6 +51,50 @@ class Library:
         self._noise: dict[str, dict[str, list[str]]] = {}
         self._by_environment: dict[str, dict[str, dict[str, list[str]]]] = {"indoor": {}, "outdoor": {}}
         self._rooms: dict[tuple[str, str], dict[str, list[str]]] = {}
+
+    @classmethod
+    def from_urgent(cls, root: str | Path | None = None) -> "Library":
+        """Read the prepared URGENT training noise lists, relative to the recipe root."""
+        root = Path(root or os.environ.get("URGENT_ROOT", ".")).expanduser().resolve()
+        data = root / "data"
+        # "scoures" is the spelling used by the official Track 1 recipe.
+        main = data / "train_sources/noise_scoures.scp"
+        wind = main.with_name("wind_noise_scoures.scp")
+        if main.is_file():
+            lists = [main, wind] if wind.is_file() else [main]
+        elif (data / "noise_train.scp").is_file():
+            lists = [data / "noise_train.scp"]
+        else:
+            raise FileNotFoundError(
+                f"No URGENT training noise list under {data}. Set URGENT_ROOT to the prepared "
+                "recipe root or use recorded_noise=0 (--recorded-noise 0) for synthetic noise."
+            )
+        result = cls()
+        for file in lists:
+            with file.open(encoding="utf-8") as rows:
+                for i, line in enumerate(rows, 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        uid, rate, path = line.strip().split(maxsplit=2)
+                        hz = int(rate)
+                        if (
+                            not 1000 <= hz <= 384000
+                            or path.endswith("|")
+                            or "\x00" in line
+                            or uid.startswith("/")
+                        ):
+                            raise ValueError
+                    except ValueError as exc:
+                        raise ValueError(f"Expected noise ID, rate and file path at {file}:{i}") from exc
+                    key = f"{uid}@{hz}"
+                    if key in result._files:
+                        raise ValueError(f"Duplicate noise ID {key} at {file}:{i}")
+                    result._files[key] = _File(root / path, rate=hz)
+            if not result._files:
+                raise ValueError(f"Empty URGENT training noise list: {file}")
+        result._noise["urgent"] = {"train": list(result._files)}
+        return result
 
     @classmethod
     def from_directory(cls, directory: str | Path) -> "Library":

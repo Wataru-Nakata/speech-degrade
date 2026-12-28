@@ -8,7 +8,7 @@ from pathlib import Path
 import soundfile as sf
 
 from ._channel import PORTABLE
-from ._schedule import CYCLE_SIZE
+from ._schedule import DEFAULT_COUNT, DEFAULT_SCENE_PROBABILITY
 from .library import Library
 from .pipeline import Augmenter
 
@@ -17,15 +17,25 @@ def _arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="speech-degrade")
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument("--seed", type=int, default=0)
+    shared.add_argument(
+        "--scene-probability",
+        type=float,
+        default=DEFAULT_SCENE_PROBABILITY,
+        help="Probability of a contextual scene (default %(default)s)",
+    )
     shared.add_argument("--library", type=Path, help="Asset directory or JSONL manifest")
-    shared.add_argument("--recorded-noise", type=float, help="Probability per noise layer")
+    shared.add_argument(
+        "--recorded-noise",
+        type=float,
+        help="Recording probability per layer (default 1 from URGENT_ROOT, 0 for synthetic only)",
+    )
     shared.add_argument("--measured-rooms", type=float, help="Probability per reverberant scene")
     shared.add_argument("--max-sources", type=int, default=3, help="Maximum noise layers, 1 to 3")
     shared.add_argument("--snr-db", type=float, nargs=2, default=(-5.0, 35.0), metavar=("LOW", "HIGH"))
     shared.add_argument("--codecs", default=",".join(PORTABLE), help="Comma-separated codec names")
     commands = parser.add_subparsers(dest="command", required=True)
     coverage = commands.add_parser("coverage", parents=[shared], help="Audit plans without rendering")
-    coverage.add_argument("--count", type=int, default=CYCLE_SIZE)
+    coverage.add_argument("--count", type=int, default=DEFAULT_COUNT)
     coverage.add_argument("--start", type=int, default=0)
     apply = commands.add_parser("apply", parents=[shared], help="Write a mono float WAV")
     apply.add_argument("input", type=Path)
@@ -47,6 +57,7 @@ def _run(args: argparse.Namespace) -> None:
             library = Library.from_manifest(args.library)
     augmenter = Augmenter(
         seed=args.seed,
+        scene_probability=args.scene_probability,
         library=library,
         recorded_noise=args.recorded_noise,
         measured_rooms=args.measured_rooms,
