@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "speech-degrade"
-version = "0.2.0"
+version = "0.3.0"
 description = "Reproducible speech degradation with layered noise, spatial rooms and device and channel effects"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -27,7 +27,7 @@ Issues = "https://github.com/Wataru-Nakata/speech-degrade/issues"
 speech-degrade = "speech_degrade.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.11"]
+dev = ["pytest>=8", "ruff>=0.11", "webdataset>=1.0.2,<2"]
 
 [tool.uv.build-backend]
 source-include = ["tests/**/*.py", "docs/*.md", "examples/*.py"]

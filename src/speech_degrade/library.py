@@ -3,12 +3,14 @@
 import io
 import json
 import os
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
 
+from . import _webdataset
 from ._schedule import pick
 
 
@@ -18,6 +20,14 @@ class _File:
     offset: int | None = None
     size: int | None = None
     rate: int | None = None
+
+    @classmethod
+    def indexed(cls, path: Path, offset: int, size: int, shard_size: int) -> "_File":
+        if type(offset) is not int or offset < 0 or type(size) is not int or not 0 < size <= 256 * 2**20:
+            raise ValueError("Expected a byte offset and a size up to 256 MiB")
+        if offset + size > shard_size:
+            raise ValueError("Byte range extends beyond the shard")
+        return cls(path, offset, size)
 
     def open(self) -> sf.SoundFile:
         if self.offset is None:
@@ -36,6 +46,15 @@ def _name(row: dict, field: str) -> str:
     if not isinstance(name, str) or not name.strip() or name.startswith(("/", "\\")) or "\x00" in name:
         raise ValueError(f"Expected a nonempty relative {field}")
     return name
+
+
+def _labels(path: Path) -> dict:
+    match path.parts:
+        case "noise", corpus, category, _:
+            return dict(kind="noise", corpus=corpus, category=category)
+        case "rir", corpus, room, mic, _:
+            return dict(kind="rir", corpus=corpus, room=room, mic=mic)
+    return {}
 
 
 class Library:
@@ -105,13 +124,53 @@ class Library:
                 if not file.is_file() or file.suffix.lower() not in (".wav", ".flac", ".ogg"):
                     continue
                 rel = file.relative_to(root)
-                fields = ("corpus", "category") if kind == "noise" else ("corpus", "room", "mic")
-                if len(rel.parts) != len(fields) + 2:
-                    raise ValueError(f"Expected {kind}/{'/'.join(fields)}/file, got {rel}")
-                row = dict(zip(fields, rel.parts[1:-1], strict=True))
-                result._add(root, dict(row, kind=kind, id=rel.as_posix(), path=rel.as_posix()))
+                labels = _labels(rel)
+                if not labels:
+                    raise ValueError(
+                        f"Expected noise/corpus/category/file or rir/corpus/room/mic/file, got {rel}"
+                    )
+                result._add(root, dict(labels, id=rel.as_posix(), path=rel.as_posix()))
         if not result._files:
             raise ValueError("No noise or RIR files found in the library")
+        return result
+
+    @classmethod
+    def from_webdataset(
+        cls,
+        shards: str | Path | Iterable[str | Path],
+        *,
+        audio_key: str | None = None,
+        defaults: Mapping[str, object] | None = None,
+    ) -> "Library":
+        """Index local uncompressed tar files or directories of shards without decoding audio.
+
+        Consecutive fields share a sample key. The optional JSON object supplies manifest
+        labels, overriding defaults. The archive alone determines the ID and byte range.
+        """
+        result = cls()
+        fallback = dict(defaults or {})
+        for path in _webdataset.shard_paths(shards):
+            shard_size = path.stat().st_size
+            for key, member, metadata in _webdataset.assets(path, audio_key):
+                labels = _labels(Path(key)) if "/" in key else {}
+                row = fallback | labels | metadata
+                row["id"] = key
+                # Some banks group RIR sources by recording and receiver, and noise by scene.
+                if "recording" in row and "receiver" in row:
+                    row.setdefault("kind", "rir")
+                    row.setdefault("room", row["recording"])
+                    receiver = row["receiver"]
+                    row.setdefault("mic", str(receiver) if type(receiver) is int else receiver)
+                elif "scene" in row:
+                    row.setdefault("kind", "noise")
+                    row.setdefault("category", row["scene"])
+                try:
+                    asset = _File.indexed(path, member.offset_data, member.size, shard_size)
+                    result._register(row, asset)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid WebDataset sample {key!r} in {path}: {exc}") from exc
+        if not result._files:
+            raise ValueError("Empty WebDataset library")
         return result
 
     @classmethod
@@ -132,26 +191,22 @@ class Library:
     def _add(self, root: Path, row: dict) -> None:
         if not isinstance(row, dict):
             raise ValueError("Expected an object")
-        key, corpus = _name(row, "id"), _name(row, "corpus")
-        if key in self._files:
-            raise ValueError(f"Duplicate ID {key}")
         path = root / _name(row, "path")
         path = path.resolve(strict=True)
         if not path.is_relative_to(root) or not path.is_file():
             raise ValueError("Audio must be a file inside the library")
         offset, size = row.get("offset"), row.get("size")
         if offset is not None or size is not None:
-            if (
-                type(offset) is not int
-                or offset < 0
-                or type(size) is not int
-                or not 0 < size <= 256 * 2**20
-            ):
-                raise ValueError("Expected a byte offset and a size up to 256 MiB")
-            if offset + size > path.stat().st_size:
-                raise ValueError("Byte range extends beyond the shard")
-        self._files[key] = _File(path, offset, size)
+            asset = _File.indexed(path, offset, size, path.stat().st_size)
+        else:
+            asset = _File(path)
+        self._register(row, asset)
 
+    def _register(self, row: dict, asset: _File) -> None:
+        key, corpus = _name(row, "id"), _name(row, "corpus")
+        if key in self._files:
+            raise ValueError(f"Duplicate ID {key}")
+        self._files[key] = asset
         if row.get("kind") == "noise":
             if not isinstance(row.get("dry", False), bool):
                 raise ValueError("dry must be a boolean")

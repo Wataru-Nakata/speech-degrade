@@ -43,6 +43,36 @@ assets/
 
 Use `Library.from_directory("assets")` or `--library assets`. WAV, FLAC and OGG are recognized subject to local decoder support. The labels come from the directory names. The path relative to the root serves as the trace ID. Recordings in this layout are treated as already spatialized. Each RIR is mono and represents one source position.
 
+## WebDataset shards
+
+`Library.from_webdataset(shards)` accepts a local uncompressed tar file, a directory of `*.tar` files or an iterable of either. Directories are read in filename order. Explicit lists and members within each shard keep their original order. Build the library once before starting workers. It indexes tar headers and JSON in memory and reads the selected audio payloads at render time. No separate index or extracted files are needed.
+
+Group fields for each key together in the archive. The part of the filename before the first dot, including its directory, is the trace ID and must be unique across shards. The following four members describe two assets.
+
+| Member | Contents |
+| --- | --- |
+| `n1.audio.flac` | Noise recording |
+| `n1.json` | `{"kind":"noise","corpus":"field","category":"rain","environment":"outdoor"}` |
+| `r1.wav` | Mono impulse response |
+| `r1.json` | `{"kind":"rir","corpus":"lab","room":"office","mic":"a","direct_sample":78}` |
+
+Use one WAV, FLAC or OGG field per key, or pass `audio_key="audio.flac"` to select a track. Each audio payload may be up to 256 MiB and each JSON object up to 1 MiB. The tar key and header determine the ID and byte range even if the JSON contains `id`, `path`, `offset` or `size`.
+
+Labels follow the [manifest](#manifest) rules below. For audio-only shards, use the [directory layout](#directory-layout) inside the tar or supply common labels in Python.
+
+```python
+from speech_degrade import Library
+
+bank = Library.from_webdataset(
+    "noise-shards",
+    defaults={"kind": "noise", "corpus": "field", "category": "traffic"},
+)
+```
+
+Per-sample JSON takes precedence over directory labels, which take precedence over `defaults`. A bank with `corpus`, `recording` and `receiver` can use the last two fields as the RIR room and microphone. A bank with `corpus` and `scene` can use the scene as the noise category. Explicit `kind`, `room`, `mic` and `category` labels take precedence over these aliases.
+
+The CLI accepts `--library assets.tar` or `--library shard-directory`. A directory containing a `noise/` or `rir/` subdirectory uses the ordinary directory loader.
+
 ## Manifest
 
 Use `Library.from_manifest("assets/index.jsonl")` or `--library assets/index.jsonl` for extra metadata. Each line is a JSON object. The following rows describe a separate example library.

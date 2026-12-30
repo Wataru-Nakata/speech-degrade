@@ -1,14 +1,15 @@
 """Public probability controls, stateless planning, rendering and checked replay."""
 
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
+from functools import partial
 from hashlib import sha256
 from itertools import combinations
 
 import numpy as np
 
-from . import _channel, _device, noise, rooms
+from . import _channel, _device, _webdataset, noise, rooms
 from ._audio import rms, waveform
 from ._schedule import (
     DEFAULT_COUNT,
@@ -144,6 +145,26 @@ class Augmenter:
         x = waveform(audio, sample_rate)
         plan = self.plan(index, effects=effects)
         return self._render(x, int(sample_rate), plan)
+
+    def webdataset(
+        self,
+        *,
+        epoch: int = 0,
+        audio_key: str | None = None,
+        effects: Iterable[str] | None = None,
+    ) -> Callable[[dict], dict]:
+        """Build a picklable WebDataset .map() transform keyed by (epoch, __key__).
+
+        Preserve the input fields and add clean, degraded, sample_rate and trace.
+        Use audio_key to select a field when a sample contains several audio tracks.
+        """
+        return partial(
+            _webdataset.augment_sample,
+            augmenter=self,
+            epoch=check_id(epoch, "epoch"),
+            audio_key=audio_key,
+            effects=None if effects is None else tuple(effects),
+        )
 
     def _render(self, x: np.ndarray, rate: int, plan: dict) -> Result:
         seed = derive(plan["seed"], f"example/{plan['index']}")

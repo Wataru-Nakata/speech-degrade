@@ -23,7 +23,9 @@ def _arguments() -> argparse.ArgumentParser:
         default=DEFAULT_SCENE_PROBABILITY,
         help="Probability of a contextual scene (default %(default)s)",
     )
-    shared.add_argument("--library", type=Path, help="Asset directory or JSONL manifest")
+    shared.add_argument(
+        "--library", type=Path, help="Asset directory, JSONL manifest, WebDataset tar or shard directory"
+    )
     shared.add_argument(
         "--recorded-noise",
         type=float,
@@ -52,7 +54,12 @@ def _run(args: argparse.Namespace) -> None:
     library = None
     if args.library is not None:
         if args.library.is_dir():
-            library = Library.from_directory(args.library)
+            if any((args.library / kind).is_dir() for kind in ("noise", "rir")):
+                library = Library.from_directory(args.library)
+            else:
+                library = Library.from_webdataset(args.library)
+        elif args.library.suffix.lower() == ".tar":
+            library = Library.from_webdataset(args.library)
         else:
             library = Library.from_manifest(args.library)
     augmenter = Augmenter(

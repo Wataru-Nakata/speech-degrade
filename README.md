@@ -9,10 +9,10 @@ Create time-aligned, degraded speech for training and testing speech restoration
 
 ## Install
 
-Python 3.10+ with NumPy, SciPy, SoundFile and pyroomacoustics. Install the [v0.2.0 release](https://github.com/Wataru-Nakata/speech-degrade/releases/tag/v0.2.0) in an active environment.
+Python 3.10+ with NumPy, SciPy, SoundFile and pyroomacoustics. Install the [v0.3.0 release](https://github.com/Wataru-Nakata/speech-degrade/releases/tag/v0.3.0) in an active environment.
 
 ```sh
-uv pip install https://github.com/Wataru-Nakata/speech-degrade/releases/download/v0.2.0/speech_degrade-0.2.0-py3-none-any.whl
+uv pip install https://github.com/Wataru-Nakata/speech-degrade/releases/download/v0.3.0/speech_degrade-0.3.0-py3-none-any.whl
 ```
 
 The same wheel URL works with `pip install`. On platforms where SoundFile ships without libsndfile, install the system library. The optional Opus, MP3 and AAC paths have [additional requirements](docs/effects.md#codecs-and-loss).
@@ -51,6 +51,28 @@ print(trace["plan"]["effects"])
 Use finite, normalized floating-point samples in `[-1, 1]` of shape `[samples]`. The returned audio is mono float32 at the same sample rate and length. A silent input remains silent. Supported rates are 8, 11.025, 12, 16, 22.05, 24, 32, 44.1, 48, 88.2 and 96 kHz.
 
 For a dataset, reuse one `Augmenter` and pass each example a different stable integer `index`. Use a global index across workers. A new index range gives a new set of draws for a subsequent epoch. Passing `effects=[]` selects identity. Omitting `effects` samples the configured distribution. Draw a recipe with `aug.plan(index)` before opening any audio.
+
+## WebDataset
+
+After installing speech-degrade, run `uv pip install webdataset` for the speech dataset reader in this example. Reading [noise and RIR shards](docs/assets.md#webdataset-shards) works with the base installation.
+
+```python
+import webdataset as wds
+from speech_degrade import Augmenter, Library
+
+assets = Library.from_webdataset(["noise.tar", "rir.tar"])
+aug = Augmenter(seed=42, library=assets)
+speech = wds.WebDataset(["speech.tar"], shardshuffle=False)
+pairs = speech.map(aug.webdataset(epoch=0))
+sample = next(iter(pairs))
+repeated = aug.replay(sample["clean"], sample["sample_rate"], sample["trace"])
+```
+
+The transform reads mono WAV, FLAC or OGG bytes in memory. It also accepts a decoded `(waveform, sample_rate)` pair with shape `[samples]` or `[1, samples]`. For multiple tracks, select one with `aug.webdataset(audio_key="speech.flac")`. The optional `effects` argument works like `aug(..., effects=...)`.
+
+Each new dictionary keeps the original fields and adds `clean`, `degraded`, `sample_rate` and `trace`. Existing fields with those names raise an error. Use `pairs.to_tuple("clean", "degraded")` before batching equal-length clips. Both waveforms are mono NumPy arrays with the same length. Encoded inputs are decoded to float32.
+
+Use a unique string `__key__` per utterance across all speech shards. The transform derives the plan index from the key and epoch, independently of the shard location, shuffle order and worker count. For new draws, build the transform with a new epoch before starting the workers.
 
 ## Command line
 
